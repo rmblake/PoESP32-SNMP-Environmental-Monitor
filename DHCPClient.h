@@ -2,12 +2,13 @@
  *    FILE: DHCPClient.h
  * PURPOSE: Minimal raw-UDP DHCP client (RFC 2131/2132) used to obtain the
  *          device network configuration AND the custom provisioning options
- *          (authorized SNMP hosts + read community) bypassing the lwIP DHCP
- *          client.
+ *          (authorized SNMP hosts, read community, SNMPv3 user) bypassing the
+ *          lwIP DHCP client.
  *
  *  It performs a full DISCOVER/OFFER/REQUEST/ACK exchange over UDP 67/68 and
- *  parses options 1 (subnet), 3 (router), 12 (hostname), and two configurable
- *  custom options (default 230 = authorized hosts, 231 = read community).
+ *  parses options 1 (subnet), 3 (router), 12 (hostname), and three configurable
+ *  custom options (default 230 = authorized hosts, 231 = read community,
+ *  232 = SNMPv3 user).
  *
  *  The Parameter Request List (option 55) includes the custom option numbers
  *  so a standards-compliant server will return them.
@@ -33,6 +34,8 @@ enum {
   DHCP_OPT_MSG_TYPE      = 53,
   DHCP_OPT_SERVER_ID     = 54,
   DHCP_OPT_PARAM_REQ     = 55,
+  DHCP_OPT_MAX_MSG_SIZE  = 57,
+  DHCP_OPT_VENDOR_CLASS  = 60,
   DHCP_OPT_RENEWAL_TIME  = 58,
   DHCP_OPT_REBIND_TIME   = 59,
   DHCP_OPT_END           = 255
@@ -53,14 +56,17 @@ enum {
 #define DHCP_CLIENT_PORT  68
 #define DHCP_SERVER_PORT  67
 // RFC 2131 requires clients to accept DHCP messages up to 576 bytes. Options 230
-// (authorized hosts) and 231 (community) add size, so a 300-byte buffer is too
-// small (a real OFFER with several hosts + community is ~366 bytes).
-#define DHCP_PACKET_SIZE  576
+// (authorized hosts), 231 (community) and 232 (SNMPv3 user, up to 228 bytes)
+// can push a reply past that, so we advertise (option 57) and accept up to
+// 1024 bytes.
+#define DHCP_PACKET_SIZE  1024
 
 #define DHCP_MAX_AUTHORIZED_HOSTS 8
 #define DHCP_MAX_COMMUNITY_LEN    31
 #define DHCP_MAX_COMMUNITY_SECRET_LEN (2 * DHCP_MAX_COMMUNITY_LEN) // hex-encoded encrypted community
 #define DHCP_MAX_HOSTNAME_LEN     63
+#define DHCP_MAX_VENDOR_CLASS_LEN 64  // option 60 string we send
+#define DHCP_MAX_V3USER_SECRET_LEN 255 // hex-encoded encrypted SNMPv3 user (<= 228 in practice)
 
 // Everything extracted from a DHCP server response.
 struct DHCPConfig {
@@ -70,6 +76,7 @@ struct DHCPConfig {
   bool hasHostname = false;
   bool hasCommunity = false;
   bool hasAuthorizedHosts = false;
+  bool hasV3User = false;
 
   IPAddress ip;                    // yiaddr
   IPAddress subnet;                // option 1
@@ -85,11 +92,14 @@ struct DHCPConfig {
   IPAddress authorizedHosts[DHCP_MAX_AUTHORIZED_HOSTS]; // configured hosts option
   uint8_t authorizedHostCount = 0;
 
+  char v3User[DHCP_MAX_V3USER_SECRET_LEN + 1]; // option 232 value (hex-encoded encrypted SNMPv3 user)
+  uint8_t v3UserLen = 0;
+
   void reset() {
-    hasIP = hasSubnet = hasGateway = hasHostname = hasCommunity = hasAuthorizedHosts = false;
+    hasIP = hasSubnet = hasGateway = hasHostname = hasCommunity = hasAuthorizedHosts = hasV3User = false;
     ip = subnet = gateway = IPAddress(0,0,0,0);
     leaseTime = 0;
-    hostnameLen = communityLen = 0;
+    hostnameLen = communityLen = v3UserLen = 0;
     authorizedHostCount = 0;
   }
 };
@@ -98,9 +108,15 @@ class DHCPClient {
 public:
   DHCPClient();
 
-  // Configure the option numbers carrying the authorized-host list and the
-  // read-community string (default 230 / 231).
-  void setCustomOptions(uint8_t authorizedHostsOption, uint8_t communityOption);
+  // Configure the option numbers carrying the authorized-host list, the
+  // read-community string and the SNMPv3 user (default 230 / 231 / 232).
+  void setCustomOptions(uint8_t authorizedHostsOption, uint8_t communityOption,
+                        uint8_t v3UserOption = 232);
+
+  // Vendor Class Identifier (option 60) sent in DISCOVER and REQUEST so DHCP
+  // servers can recognise this device type. Empty/null = don't send option 60.
+  // Longer strings are truncated to DHCP_MAX_VENDOR_CLASS_LEN.
+  void setVendorClass(const char* vendorClass);
 
   // Bind UDP port 68 and prepare the transaction. Returns false on failure.
   bool begin();
@@ -117,13 +133,16 @@ public:
 
   // Static helpers exposed for unit-style parsing.
   static bool parseOptions(const uint8_t* opts, size_t len,
-                           uint8_t authOpt, uint8_t commOpt,
+                           uint8_t authOpt, uint8_t commOpt, uint8_t v3Opt,
                            DHCPConfig& cfg, IPAddress& serverId,
                            uint8_t& msgType);
 
 private:
   uint8_t _authOpt;
   uint8_t _commOpt;
+  uint8_t _v3Opt;
+  char _vendorClass[DHCP_MAX_VENDOR_CLASS_LEN + 1];
+  uint8_t _vendorClassLen;
   uint32_t _xid;
   uint8_t _mac[6];
   bool _started;

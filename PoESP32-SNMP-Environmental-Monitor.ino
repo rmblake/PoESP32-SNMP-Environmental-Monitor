@@ -6,6 +6,19 @@ Libraries and supporting code incorporates other licenses, see https://github.co
 */
 ////////------------------------------------------- CONFIGURATION SETTINGS AREA --------------------------------------------////////
 
+#include "SNMPAgent.h"
+
+// SNMP versions answered
+//   SNMP_V3_ONLY       = SNMPv3 (USM) only - recommended
+//   SNMP_V1V2C_AND_V3  = SNMPv3 plus SNMPv1/v2c with the read community
+//   SNMP_V1V2C_ONLY    = SNMPv1/v2c only (original behaviour)
+enum SNMPVersionMode { SNMP_V3_ONLY, SNMP_V1V2C_AND_V3, SNMP_V1V2C_ONLY };
+const SNMPVersionMode SNMPVersions = SNMP_V3_ONLY;
+
+// Lowest SNMPv3 security level accepted: SNMP_SEC_AUTH_PRIV (recommended) or
+// SNMP_SEC_AUTH_NOPRIV. noAuthNoPriv requests are never answered.
+const SnmpSecLevel SNMPv3MinSecurity = SNMP_SEC_AUTH_PRIV;
+
 // DHCP provisioning mode
 //   DHCP_NEVER        = no DHCP; use compiled defaults only
 //   DHCP_IFAVAILABLE  = DHCP may override individual settings; a network change
@@ -26,6 +39,13 @@ const uint16_t revertWindowMinutes = 15;
 // DHCP option numbers carrying our custom provisioning data
 const uint8_t authorizedSNMPOption = 230; // authorized SNMP hosts (packed IPv4)
 const uint8_t readCommunityOption  = 231; // SNMP read community string
+const uint8_t snmpV3UserOption     = 232; // SNMPv3 user (encrypted; see the "V" serial command)
+
+// DHCP Vendor Class Identifier (option 60) sent with every DHCP request, so the
+// DHCP server can tell what this device is (e.g. to target options with a
+// policy or class). Keep it stable across firmware versions so server-side
+// matching keeps working after upgrades. "" = don't send option 60.
+const char DHCP_VENDOR_CLASS[] = "PoESP32-SNMP-EnvMon";
 
 // ---- Compiled default settings (fallback when DHCPControl == DHCP_IFAVAILABLE, static when DHCPControl == DHCP_NEVER) ----
 
@@ -37,15 +57,39 @@ IPAddress defaultSubnet(255, 255, 255, 0);  // Subnet mask
 
 const char DEFAULT_COMMUNITY[] = "readonly"; // SNMP read community (cleartext; if not using DHCP option 231)
 
-// Shared key that XOR-encrypts the read community for DHCP option 231. Keep it
-// the SAME on every device so the derived value is fleet-wide. Replace this
-// placeholder; 16 character minimum.
+// SNMPv3 users (up to 4), used unless DHCP option 232 supplies one.
+//   Auth: SNMP_AUTH_SHA256 (recommended), SNMP_AUTH_SHA512, SNMP_AUTH_SHA384,
+//         SNMP_AUTH_SHA224, SNMP_AUTH_SHA1, SNMP_AUTH_MD5
+//   Priv: SNMP_PRIV_AES128 (AES-128-CFB) or SNMP_PRIV_NONE
+//   Passwords: 8-64 characters. Replace these placeholders!
+const SnmpV3UserConfig DEFAULT_SNMPV3_USERS[] = {
+  // user name   auth protocol     auth password            priv protocol     priv password
+  { "monitor",   SNMP_AUTH_SHA256, "CHANGE-ME-auth-password", SNMP_PRIV_AES128, "CHANGE-ME-priv-password" },
+};
+
+// Shared key that encrypts the read community (DHCP option 231) and SNMPv3
+// user (DHCP option 232). Keep it the SAME on every device so the DHCP values
+// are fleet-wide. Replace this placeholder; 16 character minimum.
 const char COMMUNITY_KEY[] = "CHANGE-ME-to-a-long-random-key";
+
+// SNMP system description (sysDescr). The firmware version and board type are
+// appended automatically. Max 200 characters.
+const char SYS_DESCR[] = "PoESP32 SNMP Environmental Monitor";
+
+// SNMP sysObjectID: identifies the device type to monitoring systems. The
+// default sits under the same enterprise subtree as this device's sensor OIDs
+// (1.3.6.1.4.1.119.5.1.2). If your organisation has its own IANA Private
+// Enterprise Number, you can use an OID under it instead.
+const uint32_t SYS_OBJECT_ID[] = {1,3,6,1,4,1,119,5,1,2};
 
 // Authorized SNMP query hosts (IPs allowed to query this device).
 const IPAddress DEFAULT_AUTHORIZED_HOSTS[] = { IPAddress(192,168,1,5) };
 
-/* Valid OIDs (Must query one OID per request):
+/* Valid OIDs (Get, GetNext/walk and GetBulk are supported; several OIDs per request is fine):
+### sysDescr
+1.3.6.1.2.1.1.1.0
+### sysObjectID
+1.3.6.1.2.1.1.2.0
 ### Uptime
 1.3.6.1.2.1.1.3.0
 ### sysName
@@ -62,8 +106,17 @@ const IPAddress DEFAULT_AUTHORIZED_HOSTS[] = { IPAddress(192,168,1,5) };
 
 ////////--------------------------------------- DO NOT EDIT ANYTHING BELOW THIS LINE ---------------------------------------////////
 
+// Firmware version (reported in sysDescr and at boot)
+#define FIRMWARE_VERSION "2.0-snmpv3"
+
 // Auto-derived constants (do not edit)
 const uint8_t DEFAULT_AUTHORIZED_HOSTS_QTY = sizeof(DEFAULT_AUTHORIZED_HOSTS)/sizeof(IPAddress);
+const uint8_t DEFAULT_SNMPV3_USERS_QTY = sizeof(DEFAULT_SNMPV3_USERS)/sizeof(DEFAULT_SNMPV3_USERS[0]);
+const bool SNMP_V1V2C_ENABLED = (SNMPVersions != SNMP_V3_ONLY);
+const bool SNMP_V3_ENABLED    = (SNMPVersions != SNMP_V1V2C_ONLY);
+
+// SNMPv3 engine ID (RFC 3411): enterprise number + format 3 (MAC address)
+const uint32_t SNMP_ENGINE_ENTERPRISE = 119;
 
 #include <ETH.h>
 #include <AsyncUDP.h>
@@ -72,6 +125,8 @@ const uint8_t DEFAULT_AUTHORIZED_HOSTS_QTY = sizeof(DEFAULT_AUTHORIZED_HOSTS)/si
 #include <Preferences.h>
 #include "DHCPClient.h"
 #include "Encryption.h"
+#include <esp_random.h>
+#include <freertos/semphr.h>
 
 #define SHT4X_DEBUG               false   // true enables heated measurement / equilibrium debug serial output
 #define EQUILIBRIUM_WINDOW_SIZE   8       // 8 samples = 2 seconds @ 250ms intervals
@@ -121,6 +176,22 @@ static_assert(authorizedSNMPOption >= 4 && authorizedSNMPOption <= 254,
               "authorizedSNMPOption must be between 4 and 254");
 static_assert(readCommunityOption >= 4 && readCommunityOption <= 254,
               "readCommunityOption must be between 4 and 254");
+static_assert(sizeof(DHCP_VENDOR_CLASS) - 1 <= DHCP_MAX_VENDOR_CLASS_LEN,
+              "DHCP_VENDOR_CLASS must be at most 64 characters");
+static_assert(snmpV3UserOption >= 4 && snmpV3UserOption <= 254,
+              "snmpV3UserOption must be between 4 and 254");
+static_assert(authorizedSNMPOption != readCommunityOption &&
+              authorizedSNMPOption != snmpV3UserOption &&
+              readCommunityOption != snmpV3UserOption,
+              "custom DHCP option numbers must be distinct");
+static_assert(sizeof(DEFAULT_SNMPV3_USERS) / sizeof(DEFAULT_SNMPV3_USERS[0]) <= SNMP_V3_MAX_USERS,
+              "at most 4 SNMPv3 users");
+static_assert(sizeof(SYS_DESCR) - 1 <= 200, "SYS_DESCR must be at most 200 characters");
+static_assert(sizeof(SYS_OBJECT_ID) / sizeof(SYS_OBJECT_ID[0]) >= 2 &&
+              sizeof(SYS_OBJECT_ID) / sizeof(SYS_OBJECT_ID[0]) <= 32,
+              "SYS_OBJECT_ID must have 2-32 sub-identifiers");
+static_assert(SNMPv3MinSecurity != SNMP_SEC_NOAUTH_NOPRIV,
+              "SNMPv3MinSecurity must be SNMP_SEC_AUTH_NOPRIV or SNMP_SEC_AUTH_PRIV");
 
 // The community-encryption key must be long enough to be meaningful.
 static_assert(sizeof(COMMUNITY_KEY) - 1 >= 16,
@@ -137,6 +208,11 @@ uint8_t communityLen = 0;
 IPAddress authorizedHosts[MAX_AUTHORIZED_HOSTS];
 uint8_t authorizedHostCount = 0;
 
+// DHCP-provisioned SNMPv3 user (encrypted hex, as received in option 232).
+// Empty = use DEFAULT_SNMPV3_USERS.
+char v3UserSecret[DHCP_MAX_V3USER_SECRET_LEN + 1];
+uint8_t v3UserSecretLen = 0;
+
 IPAddress deviceIP, deviceGateway, deviceSubnet;   // active network config
 IPAddress priorIP, priorGateway, priorSubnet;      // last-known-good network config
 
@@ -148,28 +224,22 @@ uint32_t revertWindowStartMs = 0;
 // Asynchronous UDP object
 AsyncUDP udp;
 
-// Byte strings for managing SNMP packet data:
-static const uint8_t SNMP_ASN1_0[1] = {0x30};
-static const uint8_t SNMP_VER1_2[3] = {0x02,0x01,0x00};
-static const uint8_t SNMP_VER2_2[3] = {0x02,0x01,0x01};
-static const uint8_t SNMP_READCOMMUNITY_5[1] = {0x04};
-static const uint8_t SNMP_GETREQUEST_7_LEN[1] = {0xa0};
+// SNMP agent (v1/v2c/v3) and the lock that serialises request handling (UDP
+// task) against configuration changes (main loop).
+SNMPAgent snmp;
+SemaphoreHandle_t snmpMutex = NULL;
+uint8_t snmpEngineID[12];
+uint8_t snmpEngineIDLen = 0;
+bool snmpV3FromDhcp = false;   // users in effect came from option 232
 
-uint8_t SNMP_GETREQUEST_DATA0[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00}; // ASN.1, length (calc at runtime), ver int, ver len, ver value, community, community len
-uint8_t SNMP_GETREQUEST_DATA1[2] = {0xa2,0x00}; // request_type (0xa2), length (calc at runtime)
-uint8_t SNMP_GETREQUEST_DATA2a[8] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}; // Request ID int, RID length, RID ID[0], RID ID[1], RID ID[2], RID ID[3], RID ID[4], RID ID[5]
-uint8_t SNMP_GETREQUEST_DATA2b[6] = {0x00,0x00,0x00,0x00,0x00,0x00}; // err int, err len, err value, index int, index len, index value
-uint8_t SNMP_GETREQUEST_DATA3[6] = {0x00,0x00,0x00,0x00,0x00,0x00}; // Varbind list type, Varbind list len, Varbind type, Varbind len, Object ID, Object ID len
-
-static const uint8_t SNMP_GETUPTIME[10] = {0x2b,0x06,0x01,0x02,0x01,0x01,0x03,0x00,0x05,0x00};
-static const uint8_t SNMP_GETSYSNAME[10] = {0x2b,0x06,0x01,0x02,0x01,0x01,0x05,0x00,0x05,0x00}; // sysName -> returns hostname
-static const uint8_t SNMP_GETHOST[12] = {0x2b,0x06,0x01,0x04,0x01,0x77,0x02,0x01,0x03,0x00,0x05,0x00};
-static const uint8_t SNMP_GETTEMPC[14] = {0x2b,0x06,0x01,0x04,0x01,0x77,0x05,0x01,0x02,0x01,0x05,0x01,0x05,0x00};
-static const uint8_t SNMP_GETTEMPF[14] = {0x2b,0x06,0x01,0x04,0x01,0x77,0x05,0x01,0x02,0x01,0x05,0x02,0x05,0x00};
-static const uint8_t SNMP_GETHUMIDITY[14] = {0x2b,0x06,0x01,0x04,0x01,0x77,0x05,0x01,0x02,0x01,0x06,0x01,0x05,0x00};
-
-// Blocking flag to avoid packet processing contention in case we're flooded with requests
-volatile bool blocking = false;
+// sysDescr as served: SYS_DESCR plus the board type
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#define BOARD_DESCR " (Unit-PoE-P4, ESP32-P4, SHT4x)"
+#else
+#define BOARD_DESCR " (PoESP32, ESP32, SHT4x)"
+#endif
+char sysDescrFull[sizeof(SYS_DESCR) + sizeof(" v" FIRMWARE_VERSION) + sizeof(BOARD_DESCR)];
+uint8_t sysDescrLen = 0;
 
 // Sampling result flag to indicate a problem with the SHT40 sensor
 volatile bool sampleError = false;
@@ -207,10 +277,10 @@ bool sample(void *);
 int ctof(float x);
 // Verifies authorized caller by checking request IP
 bool authRequest(IPAddress callerIP);
-// Parses incoming SNMP messages received from valid authorized IP addresses
-int parseRequest(uint8_t *payload, size_t length);
-// Constructs and sends the response message for valid OID getRequests
-void sendGetResponse(int request, IPAddress caller, uint16_t port);
+// Supplies MIB values to the SNMP agent
+bool snmpGetValue(uint8_t mibId, SnmpValue& out);
+// (Re)derives SNMPv3 keys and pushes community/users into the agent
+void applySnmpConfig();
 
 ////////---------------------------------------     End function declarations      ---------------------------------------////////
 
@@ -229,6 +299,8 @@ const char* NVS_PRIOR_IP      = "prior_ip";
 const char* NVS_PRIOR_SUBNET  = "prior_subnet";
 const char* NVS_PRIOR_GATEWAY = "prior_gateway";
 const char* NVS_REVERT_PENDING = "revert_pending";
+const char* NVS_V3USER        = "v3user";
+const char* NVS_ENGINE_BOOTS  = "eboots";
 
 // CRC32 (IEEE 802.3, reflected polynomial 0xEDB88320)
 uint32_t crc32(const uint8_t* data, size_t len) {
@@ -324,6 +396,9 @@ void loadConfig() {
   memcpy(community, DEFAULT_COMMUNITY, communityLen);
   community[communityLen] = '\0';
 
+  v3UserSecretLen = 0;
+  v3UserSecret[0] = '\0';
+
   deviceIP = defaultIP;
   deviceGateway = defaultGateway;
   deviceSubnet = defaultSubnet;
@@ -359,6 +434,12 @@ void loadConfig() {
     community[n] = '\0';
     communityLen = n;
   }
+  if (nvsGetString(NVS_V3USER, v3UserSecret, DHCP_MAX_V3USER_SECRET_LEN)) {
+    v3UserSecretLen = strlen(v3UserSecret);
+  } else {
+    v3UserSecretLen = 0;
+    v3UserSecret[0] = '\0';
+  }
 
   uint32_t v;
   if (nvsGetU32(NVS_IP, v)) deviceIP = u32ToIp(v);
@@ -389,6 +470,9 @@ void saveConfig() {
   prefs.begin(NVS_NS, false);
   nvsPutString(NVS_HOSTNAME, hostname, hostnameLen);
   nvsPutString(NVS_COMMUNITY, community, communityLen);
+  if (v3UserSecretLen > 0) {
+    nvsPutString(NVS_V3USER, v3UserSecret, v3UserSecretLen);
+  }
   nvsPutU32(NVS_IP, ipToU32(deviceIP));
   nvsPutU32(NVS_SUBNET, ipToU32(deviceSubnet));
   nvsPutU32(NVS_GATEWAY, ipToU32(deviceGateway));
@@ -429,23 +513,82 @@ void setRevertPending(bool pending) {
   prefs.end();
 }
 
-////////---------------------------------------   Community encryption   ---------------------------------------////////
+// SNMPv3 snmpEngineBoots: incremented and persisted on every start (RFC 3414
+// replay protection relies on it never going backwards). Kept regardless of
+// DHCP mode.
+uint32_t nextEngineBoots() {
+  prefs.begin(NVS_NS, false);
+  uint32_t boots = 0;
+  if (!nvsGetU32(NVS_ENGINE_BOOTS, boots)) boots = 0;
+  if (boots < 0x7FFFFFFE) boots++;   // RFC 3414: latches at 2147483647
+  nvsPutU32(NVS_ENGINE_BOOTS, boots);
+  prefs.end();
+  return boots;
+}
+
+////////---------------------------------------   Serial provisioning commands   ---------------------------------------////////
 
 // Community encryption/decryption (ChaCha20) lives in Encryption.h/cpp. The
 // encryptCommunity()/decryptCommunity() helpers are used by the "G" command,
 // applyDhcp(), and printConfig(); they take COMMUNITY_KEY as the first argument.
+//
+// Serial commands (non-blocking; nothing on the device is changed by them):
+//   G + Enter : generate the DHCP option 231 value for a read community
+//   V + Enter : generate the DHCP option 232 value for an SNMPv3 user
+// Each mode exits 30 (G) or 60 (V) seconds after the last input.
+enum SerialMode { SER_IDLE, SER_G, SER_V_USER, SER_V_AUTHPROTO, SER_V_AUTHPASS, SER_V_PRIVPROTO, SER_V_PRIVPASS };
+SerialMode serMode = SER_IDLE;
+uint32_t serLastInput = 0;
+V3UserSecret serV3;
 
-// Serial "G" command state machine (non-blocking). Type "G" + Enter to enter
-// generate-key mode, then type a community string to encrypt and print the DHCP
-// option value. The mode auto-exits 30 seconds after the last value is supplied.
-bool gModeActive = false;
-uint32_t gModeLastInput = 0;
+bool parseAuthProto(const String& in, uint8_t& out) {
+  String t = in; t.toUpperCase(); t.replace("-", ""); t.replace("_", "");
+  if (t.length() == 0 || t == "SHA256") { out = SNMP_AUTH_SHA256; return true; }
+  if (t == "SHA" || t == "SHA1")         { out = SNMP_AUTH_SHA1;   return true; }
+  if (t == "SHA224")                     { out = SNMP_AUTH_SHA224; return true; }
+  if (t == "SHA384")                     { out = SNMP_AUTH_SHA384; return true; }
+  if (t == "SHA512")                     { out = SNMP_AUTH_SHA512; return true; }
+  if (t == "MD5")                        { out = SNMP_AUTH_MD5;    return true; }
+  return false;
+}
+
+void serPromptV() {
+  switch (serMode) {
+    case SER_V_USER:      Serial.println("SNMPv3 user name (1-32 characters):"); break;
+    case SER_V_AUTHPROTO: Serial.println("Auth protocol [SHA-256 | SHA-512 | SHA-384 | SHA-224 | SHA | MD5] (Enter = SHA-256):"); break;
+    case SER_V_AUTHPASS:  Serial.println("Auth password (8-32 characters):"); break;
+    case SER_V_PRIVPROTO: Serial.println("Privacy protocol [AES | none] (Enter = AES):"); break;
+    case SER_V_PRIVPASS:  Serial.println("Privacy password (8-32 characters):"); break;
+    default: break;
+  }
+}
+
+void serFinishV() {
+  uint8_t nonce[8];
+  esp_fill_random(nonce, sizeof(nonce));
+  char hex[V3SECRET_HEX_MAX + 1];
+  if (encryptV3User(COMMUNITY_KEY, serV3, nonce, hex, sizeof(hex))) {
+    Serial.print("DHCP option ");
+    Serial.print(snmpV3UserOption);
+    Serial.print(" value: ");
+    Serial.println(hex);
+    Serial.print("(user '"); Serial.print(serV3.name); Serial.print("', ");
+    Serial.print(SNMPAgent::authName((SnmpAuthProto)serV3.auth)); Serial.print(" / ");
+    Serial.print(SNMPAgent::privName((SnmpPrivProto)serV3.priv)); Serial.println(")");
+  } else {
+    Serial.println("Could not encode the SNMPv3 user.");
+  }
+  memset(&serV3, 0, sizeof(serV3));
+  serMode = SER_IDLE;
+}
 
 void handleSerialCommand() {
-  // Auto-exit generate-key mode 30 seconds after the last value was supplied.
-  if (gModeActive && ((uint32_t)(millis() - gModeLastInput) >= 30000)) {
-    gModeActive = false;
-    Serial.println("G mode idle timeout; exiting.");
+  // Auto-exit a provisioning mode after inactivity.
+  uint32_t idleLimit = (serMode == SER_G) ? 30000 : 60000;
+  if (serMode != SER_IDLE && ((uint32_t)(millis() - serLastInput) >= idleLimit)) {
+    serMode = SER_IDLE;
+    memset(&serV3, 0, sizeof(serV3));
+    Serial.println("Serial command idle timeout; exiting.");
     return;
   }
 
@@ -453,37 +596,92 @@ void handleSerialCommand() {
 
   String line = Serial.readStringUntil('\n');
   line.trim();
-  if (line.length() == 0) return;
+  // Empty input is meaningful only at the protocol prompts (choose default).
+  if (line.length() == 0 && serMode != SER_V_AUTHPROTO && serMode != SER_V_PRIVPROTO) return;
+  serLastInput = millis();
 
-  if (gModeActive) {
-    // Already in generate-key mode: treat input as a community value to encrypt.
-    if (line.equalsIgnoreCase("G")) {
-      Serial.println("Enter the community string (then press Enter):");
-      gModeLastInput = millis();
+  switch (serMode) {
+    case SER_IDLE:
+      if (line.equalsIgnoreCase("G")) {
+        serMode = SER_G;
+        Serial.println("Enter the community string (then press Enter):");
+      } else if (line.equalsIgnoreCase("V")) {
+        memset(&serV3, 0, sizeof(serV3));
+        serMode = SER_V_USER;
+        serPromptV();
+      } else {
+        Serial.println("Unknown command. Type 'G' + Enter for the DHCP option 231 (community) value,");
+        Serial.println("or 'V' + Enter for the DHCP option 232 (SNMPv3 user) value.");
+      }
+      return;
+
+    case SER_G: {
+      // Treat input as a community value to encrypt.
+      if (line.equalsIgnoreCase("G")) {
+        Serial.println("Enter the community string (then press Enter):");
+        return;
+      }
+      if (line.length() > COMMUNITY_MAX_LEN) {
+        line.remove(COMMUNITY_MAX_LEN);
+        Serial.println("(community truncated to 31 characters)");
+      }
+      char secret[2 * COMMUNITY_MAX_LEN + 1];
+      encryptCommunity(COMMUNITY_KEY, line.c_str(), line.length(), secret, sizeof(secret));
+      Serial.print("DHCP option ");
+      Serial.print(readCommunityOption);
+      Serial.print(" value: ");
+      Serial.println(secret);
+      Serial.println("(type another community, or wait 30s to exit)");
       return;
     }
-    if (line.length() > COMMUNITY_MAX_LEN) {
-      line.remove(COMMUNITY_MAX_LEN);
-      Serial.println("(community truncated to 31 characters)");
-    }
-    char secret[2 * COMMUNITY_MAX_LEN + 1];
-    encryptCommunity(COMMUNITY_KEY, line.c_str(), line.length(), secret, sizeof(secret));
-    Serial.print("DHCP option ");
-    Serial.print(readCommunityOption);
-    Serial.print(" value: ");
-    Serial.println(secret);
-    gModeLastInput = millis();
-    Serial.println("(type another community, or wait 30s to exit)");
-    return;
-  }
 
-  // Not in generate-key mode: only "G" is recognized.
-  if (line.equalsIgnoreCase("G")) {
-    gModeActive = true;
-    gModeLastInput = millis();
-    Serial.println("Enter the community string (then press Enter):");
-  } else {
-    Serial.println("Unknown command. Type 'G' + Enter to generate the DHCP option 231 value.");
+    case SER_V_USER:
+      if (line.length() > V3SECRET_USER_MAX) { Serial.println("Too long."); serPromptV(); return; }
+      strncpy(serV3.name, line.c_str(), V3SECRET_USER_MAX);
+      serMode = SER_V_AUTHPROTO;
+      serPromptV();
+      return;
+
+    case SER_V_AUTHPROTO:
+      if (!parseAuthProto(line, serV3.auth)) { Serial.println("Unrecognised protocol."); serPromptV(); return; }
+      serMode = SER_V_AUTHPASS;
+      serPromptV();
+      return;
+
+    case SER_V_AUTHPASS:
+      if (line.length() < SNMP_V3_PASS_MIN_LEN || line.length() > V3SECRET_PASS_MAX) {
+        Serial.println("Password must be 8-32 characters."); serPromptV(); return;
+      }
+      strncpy(serV3.authPass, line.c_str(), V3SECRET_PASS_MAX);
+      serMode = SER_V_PRIVPROTO;
+      serPromptV();
+      return;
+
+    case SER_V_PRIVPROTO: {
+      String t = line; t.toUpperCase();
+      if (t.length() == 0 || t == "AES" || t == "AES128") {
+        serV3.priv = SNMP_PRIV_AES128;
+        serMode = SER_V_PRIVPASS;
+        serPromptV();
+      } else if (t == "NONE") {
+        serV3.priv = SNMP_PRIV_NONE;
+        if (SNMPv3MinSecurity == SNMP_SEC_AUTH_PRIV) {
+          Serial.println("Note: this device requires authPriv (SNMPv3MinSecurity), so a user without privacy will be refused.");
+        }
+        serFinishV();
+      } else {
+        Serial.println("Unrecognised protocol."); serPromptV();
+      }
+      return;
+    }
+
+    case SER_V_PRIVPASS:
+      if (line.length() < SNMP_V3_PASS_MIN_LEN || line.length() > V3SECRET_PASS_MAX) {
+        Serial.println("Password must be 8-32 characters."); serPromptV(); return;
+      }
+      strncpy(serV3.privPass, line.c_str(), V3SECRET_PASS_MAX);
+      serFinishV();
+      return;
   }
 }
 
@@ -528,6 +726,25 @@ bool applyDhcp(const DHCPConfig& cfg) {
     community[decLen] = '\0';
     communityLen = decLen;
   }
+  if (cfg.hasV3User) {
+    bool changed = (cfg.v3UserLen != v3UserSecretLen || memcmp(v3UserSecret, cfg.v3User, cfg.v3UserLen) != 0);
+    if (changed) {
+      // Validate before accepting: a bad value (wrong COMMUNITY_KEY, typo)
+      // must not replace working credentials.
+      V3UserSecret u;
+      if (decryptV3User(COMMUNITY_KEY, cfg.v3User, cfg.v3UserLen, u) &&
+          u.auth >= SNMP_AUTH_MD5 && u.auth <= SNMP_AUTH_SHA512 && u.priv <= SNMP_PRIV_AES128) {
+        Serial.print("DHCP: SNMPv3 user changed -> '"); Serial.print(u.name); Serial.println("'");
+        memcpy(v3UserSecret, cfg.v3User, cfg.v3UserLen);
+        v3UserSecret[cfg.v3UserLen] = '\0';
+        v3UserSecretLen = cfg.v3UserLen;
+      } else {
+        Serial.print("DHCP: option "); Serial.print(snmpV3UserOption);
+        Serial.println(" could not be decrypted (COMMUNITY_KEY mismatch or corrupt value); ignored");
+      }
+      memset(&u, 0, sizeof(u));
+    }
+  }
   if (cfg.hasAuthorizedHosts) {
     bool changed = (cfg.authorizedHostCount != authorizedHostCount);
     if (!changed) {
@@ -560,6 +777,10 @@ bool applyDhcp(const DHCPConfig& cfg) {
 void printConfig() {
   Serial.println();
   Serial.println("=== Device Configuration ===");
+  Serial.print("Firmware: "); Serial.println(FIRMWARE_VERSION);
+  if (DHCPControl != DHCP_NEVER && DHCP_VENDOR_CLASS[0] != '\0') {
+    Serial.print("DHCP vendor class (option 60): "); Serial.println(DHCP_VENDOR_CLASS);
+  }
   Serial.print("Hostname: "); Serial.println(hostname);
   Serial.print("IP:       "); Serial.println(deviceIP);
   Serial.print("Subnet:   "); Serial.println(deviceSubnet);
@@ -575,10 +796,40 @@ void printConfig() {
   }
   Serial.println();
 
-  // Show the community in its encrypted (hex) form, never as cleartext.
-  char obfCommunity[2 * COMMUNITY_MAX_LEN + 1];
-  encryptCommunity(COMMUNITY_KEY, community, communityLen, obfCommunity, sizeof(obfCommunity));
-  Serial.print("Community (encrypted): "); Serial.println(obfCommunity);
+  Serial.print("SNMP:     ");
+  Serial.println(SNMPVersions == SNMP_V3_ONLY ? "v3 only" :
+                 SNMPVersions == SNMP_V1V2C_ONLY ? "v1/v2c only" : "v1/v2c + v3");
+
+  if (SNMP_V1V2C_ENABLED) {
+    // Show the community in its encrypted (hex) form, never as cleartext.
+    char obfCommunity[2 * COMMUNITY_MAX_LEN + 1];
+    encryptCommunity(COMMUNITY_KEY, community, communityLen, obfCommunity, sizeof(obfCommunity));
+    Serial.print("Community (encrypted): "); Serial.println(obfCommunity);
+  }
+  if (SNMP_V3_ENABLED) {
+    Serial.print("SNMPv3 engine ID: 0x");
+    for (uint8_t i = 0; i < snmpEngineIDLen; i++) Serial.printf("%02X", snmpEngineID[i]);
+    Serial.println();
+    Serial.print("SNMPv3 engine boots: "); Serial.println(snmp.engineBoots());
+    Serial.print("SNMPv3 minimum level: ");
+    Serial.println(SNMPv3MinSecurity == SNMP_SEC_AUTH_PRIV ? "authPriv" : "authNoPriv");
+    Serial.print("SNMPv3 users ("); Serial.print(snmp.userCount());
+    Serial.println(snmpV3FromDhcp ? ", from DHCP option):" : ", compiled):");
+    if (snmpV3FromDhcp) {
+      V3UserSecret u;
+      if (decryptV3User(COMMUNITY_KEY, v3UserSecret, v3UserSecretLen, u)) {
+        Serial.printf("  %s  auth=%s  priv=%s\n", u.name, SNMPAgent::authName((SnmpAuthProto)u.auth),
+                      SNMPAgent::privName((SnmpPrivProto)u.priv));
+      }
+      memset(&u, 0, sizeof(u));
+    } else {
+      for (uint8_t i = 0; i < DEFAULT_SNMPV3_USERS_QTY && i < snmp.userCount(); i++) {
+        Serial.printf("  %s  auth=%s  priv=%s\n", DEFAULT_SNMPV3_USERS[i].name,
+                      SNMPAgent::authName(DEFAULT_SNMPV3_USERS[i].auth),
+                      SNMPAgent::privName(DEFAULT_SNMPV3_USERS[i].priv));
+      }
+    }
+  }
   Serial.print("Authorized hosts ("); Serial.print(authorizedHostCount); Serial.println("):");
   for (uint8_t i = 0; i < authorizedHostCount; i++) {
     Serial.print("  "); Serial.println(authorizedHosts[i]); // TEMP: remove after verification
@@ -598,7 +849,9 @@ uint32_t dhcpLastQueryMs = 0; // millis() of the last DHCP re-query
 
 bool dhcpHasAllRequired(const DHCPConfig& cfg) {
   return cfg.hasIP && cfg.hasSubnet && cfg.hasGateway &&
-         cfg.hasHostname && cfg.hasCommunity && cfg.hasAuthorizedHosts;
+         cfg.hasHostname && cfg.hasAuthorizedHosts &&
+         (!SNMP_V1V2C_ENABLED || cfg.hasCommunity) &&
+         (!SNMP_V3_ENABLED || cfg.hasV3User);
 }
 
 void dhcpPrintMissing(const DHCPConfig& cfg) {
@@ -607,7 +860,8 @@ void dhcpPrintMissing(const DHCPConfig& cfg) {
   if (!cfg.hasSubnet)          Serial.println("  - subnet mask (option 1)");
   if (!cfg.hasGateway)         Serial.println("  - gateway (option 3)");
   if (!cfg.hasHostname)        Serial.println("  - hostname (option 12)");
-  if (!cfg.hasCommunity)       Serial.println("  - read community (option readCommunityOption)");
+  if (SNMP_V1V2C_ENABLED && !cfg.hasCommunity) Serial.println("  - read community (option readCommunityOption)");
+  if (SNMP_V3_ENABLED && !cfg.hasV3User)       Serial.println("  - SNMPv3 user (option snmpV3UserOption)");
   if (!cfg.hasAuthorizedHosts) Serial.println("  - authorized hosts (option authorizedSNMPOption)");
 }
 
@@ -630,7 +884,17 @@ bool dhcpNegotiateAndApply(bool requireAll) {
   }
 
   IPAddress oldIP = deviceIP, oldSubnet = deviceSubnet, oldGateway = deviceGateway;
+  char oldV3[DHCP_MAX_V3USER_SECRET_LEN + 1];
+  uint8_t oldV3Len = v3UserSecretLen;
+  memcpy(oldV3, v3UserSecret, v3UserSecretLen);
+  char oldCommunity[COMMUNITY_MAX_LEN + 1];
+  uint8_t oldCommunityLen = communityLen;
+  memcpy(oldCommunity, community, communityLen);
+
+  // Hostname / authorized hosts are read by the SNMP task: change them under the lock.
+  if (snmpMutex) xSemaphoreTake(snmpMutex, portMAX_DELAY);
   bool networkChanged = applyDhcp(cfg);
+  if (snmpMutex) xSemaphoreGive(snmpMutex);
 
   if (networkChanged) {
     // Only capture the current config as "prior" if it is known-good. If we are
@@ -649,6 +913,13 @@ bool dhcpNegotiateAndApply(bool requireAll) {
   }
 
   saveConfig(); // persist non-network changes
+
+  // Push a changed community / SNMPv3 user into the running agent.
+  if (snmpEngineIDLen > 0 &&
+      (oldV3Len != v3UserSecretLen || memcmp(oldV3, v3UserSecret, oldV3Len) != 0 ||
+       oldCommunityLen != communityLen || memcmp(oldCommunity, community, communityLen) != 0)) {
+    applySnmpConfig();
+  }
   return true;
 }
 
@@ -687,281 +958,134 @@ bool authRequest(IPAddress callerIP)
   return false;
 }
 
-// Parse and validate GetRequest
-// Returns -1 for invalid/unsupported, 0 for uptime, 1 for hostname, 2 for .1 degrees C, 3 for degrees F, 4 for humidity
-int parseRequest(uint8_t *payload, size_t length)
+// Engine time (seconds since boot) for SNMPv3. 64-bit timer, so no 49-day wrap.
+uint32_t engineTimeSec()
 {
-  if (!payload) return -1; // Null request
-  if(blocking == false)
-  {
-    blocking = true;
-    if(memcmp(SNMP_ASN1_0,payload,sizeof(SNMP_ASN1_0)) == 0)
-    {
-      Serial.print("ASN1: Valid");
-      Serial.println();
-      if(memcmp(SNMP_VER1_2,payload+2,sizeof(SNMP_VER1_2)) == 0 || memcmp(SNMP_VER2_2,payload+2,sizeof(SNMP_VER2_2)) == 0)
-      {
-        Serial.print("SNMP Version 1 or 2: Valid");
-        Serial.println();
-        if(memcmp(SNMP_READCOMMUNITY_5,payload+5,sizeof(SNMP_READCOMMUNITY_5)) == 0)
-        {
-          Serial.print("Read Community Supplied");
-          Serial.println();
-          if(payload[6] == communityLen)
-          {
-            Serial.print("Read Community Length Matched");
-            Serial.println();
-            if(memcmp(community,payload+7,communityLen) == 0)
-            {
-              Serial.print("Read Community Value Matched");
-              Serial.println();
-              if(memcmp(SNMP_GETREQUEST_7_LEN,payload+7+communityLen,sizeof(SNMP_GETREQUEST_7_LEN)) == 0)
-              {
-                Serial.print("Processing GetRequest...");
-                Serial.println();
-                
-                // Copy portions of the caller's request info into buffers for us to then send back in the response.
-                memcpy(SNMP_GETREQUEST_DATA0,payload,7);
-                uint8_t RIDLength = payload[10+communityLen]; // Retrieve the Request ID value length
-                if (RIDLength > 6) return -1; // Prevent overflow of SNMP_GETREQUEST_DATA2a[8] (RIDLength+2 must be <= 8)
-                if (9+communityLen+RIDLength+14 > length) return -1; // Prevent out-of-bounds memory read
-                memcpy(SNMP_GETREQUEST_DATA2a,payload+9+communityLen,RIDLength+2); // Get the Request ID info
-                memcpy(SNMP_GETREQUEST_DATA2b,payload+9+communityLen+RIDLength+2,6); // Get the Error info
-                memcpy(SNMP_GETREQUEST_DATA3,payload+9+communityLen+RIDLength+2+6,6); // Get Varbind and Object info
-
-                // We finished processing a valid uptime request packet.  Return 0 to the caller.
-                if(memcmp(SNMP_GETUPTIME,payload+length-sizeof(SNMP_GETUPTIME),sizeof(SNMP_GETUPTIME)) == 0)
-                {
-                  return 0;
-                }
-                // We finished processing a valid sysName request.  Return 5 (hostname) to the caller.
-                if(memcmp(SNMP_GETSYSNAME,payload+length-sizeof(SNMP_GETSYSNAME),sizeof(SNMP_GETSYSNAME)) == 0)
-                {
-                  return 5;
-                }
-                // We finished processing a valid hostname request packet.  Return 1 to the caller.
-                if(memcmp(SNMP_GETHOST,payload+length-sizeof(SNMP_GETHOST),sizeof(SNMP_GETHOST)) == 0)
-                {
-                  return 1;
-                }
-                // We finished processing a valid .1 degrees C request packet.  Return 2 to the caller.
-                if(memcmp(SNMP_GETTEMPC,payload+length-sizeof(SNMP_GETTEMPC),sizeof(SNMP_GETTEMPC)) == 0)
-                {
-                  return 2;
-                }
-                // We finished processing a valid degrees F request packet.  Return 3 to the caller.
-                if(memcmp(SNMP_GETTEMPF,payload+length-sizeof(SNMP_GETTEMPF),sizeof(SNMP_GETTEMPF)) == 0)
-                {
-                  return 3;
-                }
-                // We finished processing a valid % relative humidity request packet.  Return 4 to the caller.
-                if(memcmp(SNMP_GETHUMIDITY,payload+length-sizeof(SNMP_GETHUMIDITY),sizeof(SNMP_GETHUMIDITY)) == 0)
-                {
-                  return 4;
-                }
-                // We don't know what this is, print to serial console for debugging
-                Serial.println();
-                Serial.print("Unsupported or invalid payload: ");
-                for(int idx = 0; idx < length; idx++)
-                {
-                  Serial.printf("%02x",payload[idx]);
-                }
-                Serial.println();
-                Serial.println();
-                return -1; // Unsupported/unknown request
-              }
-              return -1; // Unsupported/unknown request
-            }
-            return -1; // Unsupported/unknown request
-          }
-          return -1; // Unsupported/unknown request
-        }
-        return -1; // Unsupported/unknown request
-      }
-      return -1; // Unsupported/unknown request
-    }
-    return -1; // Unsupported/unknown request
-  }
-  return -1; // Currently blocked processing a request.  We'll ignore this one, release the blocking flag, and wait for a subsequent request to come in.
+  return (uint32_t)(esp_timer_get_time() / 1000000LL);
 }
 
-// Build and send response to valid getRequest
-void sendGetResponse(int request, IPAddress caller, uint16_t port)
+// Supply a MIB value to the SNMP agent. Returning false marks the reading as
+// unreliable: the agent still returns the value, with error-status genErr
+// ("General Failure" in most managers), exactly as the original firmware did.
+bool snmpGetValue(uint8_t mibId, SnmpValue& out)
 {
-  // For sensor data requests, validate sample values before responding
-  if(request > 1)
+  bool sensorOK = !(sampleError || pHumidity == 0 || pHumidity > 100 ||
+                    fTemp < -40 || fTemp >= 141 || cTemp < -400 || cTemp >= 601);
+  switch (mibId)
   {
-    if(sampleError || pHumidity == 0 || pHumidity > 100 || fTemp < -40 || fTemp >= 141 || cTemp < -400 || cTemp >= 601)
+    case MIB_SYSDESCR:
+      out.type   = SNMP_TYPE_OCTETS;
+      out.str    = (const uint8_t*)sysDescrFull;
+      out.strLen = sysDescrLen;
+      return true;
+    case MIB_SYSOBJECTID:
+      out.type   = SNMP_TYPE_OID;
+      out.oid    = SYS_OBJECT_ID;
+      out.oidLen = sizeof(SYS_OBJECT_ID) / sizeof(SYS_OBJECT_ID[0]);
+      return true;
+    case MIB_UPTIME:   // TimeTicks (1/100 s), wraps like a normal sysUpTime
+      out.type = SNMP_TYPE_TIMETICKS;
+      out.num  = (uint32_t)((esp_timer_get_time() / 10000) & 0xFFFFFFFF);
+      return true;
+    case MIB_SYSNAME:
+    case MIB_HOSTNAME:
+      out.type   = SNMP_TYPE_OCTETS;
+      out.str    = (const uint8_t*)hostname;
+      out.strLen = hostnameLen;
+      return true;
+    case MIB_TEMP_C:   // .1 degrees C
+      out.type = SNMP_TYPE_INTEGER;
+      out.num  = cTemp;
+      return sensorOK;
+    case MIB_TEMP_F:
+      out.type = SNMP_TYPE_INTEGER;
+      out.num  = fTemp;
+      return sensorOK;
+    case MIB_HUMIDITY:
+      out.type = SNMP_TYPE_INTEGER;
+      out.num  = pHumidity;
+      return sensorOK;
+  }
+  return false;
+}
+
+// Derive SNMPv3 keys (slow: ~two 1 MB hash passes per user, so done outside
+// the lock) and install them, together with the community, into the agent.
+// Uses the DHCP-provisioned user if there is a valid one, else the compiled users.
+void applySnmpConfig()
+{
+  static SnmpV3UserKeys keys[SNMP_V3_MAX_USERS];
+  uint8_t keyCount = 0;
+  bool fromDhcp = false;
+  const char* err = nullptr;
+
+  if (SNMP_V3_ENABLED)
+  {
+    if (v3UserSecretLen > 0)
     {
-      SNMP_GETREQUEST_DATA2b[2] = 0x05; // Add error to getResponse message
+      V3UserSecret u;
+      if (decryptV3User(COMMUNITY_KEY, v3UserSecret, v3UserSecretLen, u))
+      {
+        SnmpV3UserConfig c = { u.name, (SnmpAuthProto)u.auth, u.authPass, (SnmpPrivProto)u.priv, u.privPass };
+        if (SNMPAgent::localizeUsers(&c, 1, snmpEngineID, snmpEngineIDLen, keys, &err))
+        {
+          keyCount = 1;
+          fromDhcp = true;
+        }
+      }
+      else
+      {
+        err = "stored option 232 value could not be decrypted";
+      }
+      memset(&u, 0, sizeof(u));
+      if (!fromDhcp)
+      {
+        Serial.print("SNMPv3: DHCP-provisioned user rejected (");
+        Serial.print(err ? err : "invalid");
+        Serial.println("); using compiled users");
+      }
+    }
+    if (!fromDhcp)
+    {
+      if (SNMPAgent::localizeUsers(DEFAULT_SNMPV3_USERS, DEFAULT_SNMPV3_USERS_QTY,
+                                   snmpEngineID, snmpEngineIDLen, keys, &err))
+      {
+        keyCount = DEFAULT_SNMPV3_USERS_QTY;
+      }
+      else
+      {
+        Serial.print("SNMPv3: compiled user configuration invalid: ");
+        Serial.println(err ? err : "unknown error");
+        Serial.println("SNMPv3: no users installed; v3 requests will be refused");
+        keyCount = 0;
+      }
+      for (uint8_t i = 0; i < DEFAULT_SNMPV3_USERS_QTY; i++)
+      {
+        if (strncmp(DEFAULT_SNMPV3_USERS[i].authPass, "CHANGE-ME", 9) == 0 ||
+            (DEFAULT_SNMPV3_USERS[i].privPass && strncmp(DEFAULT_SNMPV3_USERS[i].privPass, "CHANGE-ME", 9) == 0))
+        {
+          Serial.println("WARNING: SNMPv3 user still has a placeholder CHANGE-ME password!");
+          break;
+        }
+      }
     }
   }
-  uint8_t RIDLength = SNMP_GETREQUEST_DATA2a[1];
-  switch(request)
-  {
-    case 0 : // Return uptime
-    {
-      uint8_t dataType[2] = {0x43,0x04}; // Timetick, uint32
-      int64_t microval = esp_timer_get_time()/10000; // Convert micros to 1/100ths of a second
-      uint32_t val = static_cast<uint32_t>(microval & 0x0FFFFFFFF); // Uptime
-      uint8_t value[4];
-      value[0] = (val >> 24) & 0xFF;
-      value[1] = (val >> 16) & 0xFF;
-      value[2] = (val >> 8) & 0xFF;
-      value[3] = val & 0xFF;
-      uint8_t PDULen = 24 + RIDLength + 4; // getResponse PDU length plus 4 byte value
-      SNMP_GETREQUEST_DATA1[1] = PDULen;
-      SNMP_GETREQUEST_DATA3[1] = SNMP_GETREQUEST_DATA3[1] + 4; // Add four bytes to the varbind list to accommodate the 32 bit value being returned
-      SNMP_GETREQUEST_DATA3[3] = SNMP_GETREQUEST_DATA3[3] + 4; // Add four bytes to the varbind item to accommodate the 32 bit value being returned
-      uint8_t packetLen = (PDULen + 7 + communityLen); // +community length
-      SNMP_GETREQUEST_DATA0[1] = packetLen;
-      int responseBytes = (packetLen + 2); // +2 to add back the header bytes
-      uint8_t responsePayload[responseBytes];
-      memcpy(responsePayload,SNMP_GETREQUEST_DATA0,7);
-      memcpy(responsePayload+7,community,communityLen);
-      memcpy(responsePayload+7+communityLen,SNMP_GETREQUEST_DATA1,2);
-      memcpy(responsePayload+9+communityLen,SNMP_GETREQUEST_DATA2a,RIDLength+2); // Get the Request ID info
-      memcpy(responsePayload+9+communityLen+RIDLength+2,SNMP_GETREQUEST_DATA2b,6); // Get the Error info
-      memcpy(responsePayload+17+communityLen+RIDLength,SNMP_GETREQUEST_DATA3,6);
-      memcpy(responsePayload+23+communityLen+RIDLength,SNMP_GETUPTIME,8);
-      memcpy(responsePayload+31+communityLen+RIDLength,dataType,2);
-      memcpy(responsePayload+33+communityLen+RIDLength,value,4);
-      udp.writeTo(responsePayload,responseBytes,caller,port);
-      Serial.println();
-      break;
-    }
-    case 1 : // Return hostname
-    {
-      uint8_t dataType[2] = {0x04,hostnameLen}; // String, length of hostname
-      uint8_t PDULen = 26 + RIDLength + hostnameLen; // getResponse PDU length plus length of Request ID plus hostname
-      SNMP_GETREQUEST_DATA1[1] = PDULen;
-      SNMP_GETREQUEST_DATA3[1] = SNMP_GETREQUEST_DATA3[1] + hostnameLen; // Add bytes to the varbind list to accommodate the hostname value being returned
-      SNMP_GETREQUEST_DATA3[3] = SNMP_GETREQUEST_DATA3[3] + hostnameLen; // Add bytes to the varbind item to accommodate the hostname value being returned
-      uint8_t packetLen = (PDULen + 7 + communityLen); // +community length
-      SNMP_GETREQUEST_DATA0[1] = packetLen;
-      int responseBytes = (packetLen + 2); // +2 to add back the header bytes
-      uint8_t responsePayload[responseBytes];
-      memcpy(responsePayload,SNMP_GETREQUEST_DATA0,7);
-      memcpy(responsePayload+7,community,communityLen);
-      memcpy(responsePayload+7+communityLen,SNMP_GETREQUEST_DATA1,2);
-      memcpy(responsePayload+9+communityLen,SNMP_GETREQUEST_DATA2a,RIDLength+2); // Get the Request ID info
-      memcpy(responsePayload+9+communityLen+RIDLength+2,SNMP_GETREQUEST_DATA2b,6); // Get the Error info
-      memcpy(responsePayload+17+communityLen+RIDLength,SNMP_GETREQUEST_DATA3,6);
-      memcpy(responsePayload+23+communityLen+RIDLength,SNMP_GETHOST,10);
-      memcpy(responsePayload+33+communityLen+RIDLength,dataType,2);
-      memcpy(responsePayload+35+communityLen+RIDLength,hostname,hostnameLen);
-      udp.writeTo(responsePayload,responseBytes,caller,port);
-      Serial.println();
-      break;
-    }
-    case 2 : // Return .1 degrees C
-    {
-      uint8_t dataType[2] = {0x02,0x02}; // Integer, 2 bytes
-      uint8_t value[2];
-      value[0] = (cTemp >> 8) & 0xFF;
-      value[1] = cTemp & 0xFF;
-      uint8_t PDULen = 28 + RIDLength + 2; // getResponse PDU length plus two bytes
-      SNMP_GETREQUEST_DATA1[1] = PDULen;
-      SNMP_GETREQUEST_DATA3[1] = SNMP_GETREQUEST_DATA3[1] + 2; // Add 2 bytes to the varbind list to accommodate the .1 degrees C value being returned
-      SNMP_GETREQUEST_DATA3[3] = SNMP_GETREQUEST_DATA3[3] + 2; // Add 2 bytes to the varbind item to accommodate the .1 degrees C value being returned
-      uint8_t packetLen = (PDULen + 7 + communityLen); // +community length
-      SNMP_GETREQUEST_DATA0[1] = packetLen;
-      int responseBytes = (packetLen + 2); // +2 to add back the header bytes
-      uint8_t responsePayload[responseBytes];
-      memcpy(responsePayload,SNMP_GETREQUEST_DATA0,7);
-      memcpy(responsePayload+7,community,communityLen);
-      memcpy(responsePayload+7+communityLen,SNMP_GETREQUEST_DATA1,2);
-      memcpy(responsePayload+9+communityLen,SNMP_GETREQUEST_DATA2a,RIDLength+2); // Get the Request ID info
-      memcpy(responsePayload+9+communityLen+RIDLength+2,SNMP_GETREQUEST_DATA2b,6); // Get the Error info
-      memcpy(responsePayload+17+communityLen+RIDLength,SNMP_GETREQUEST_DATA3,6);
-      memcpy(responsePayload+23+communityLen+RIDLength,SNMP_GETTEMPC,12);
-      memcpy(responsePayload+35+communityLen+RIDLength,dataType,2);
-      memcpy(responsePayload+37+communityLen+RIDLength,value,2);
-      udp.writeTo(responsePayload,responseBytes,caller,port);
-      Serial.println();
-      break;
-    }
-    case 3 : // Return degrees F
-    {
-      uint8_t dataType[2] = {0x02,0x02}; // Integer, 2 bytes *
-      uint8_t value[2];
-      value[0] = (fTemp >> 8) & 0xFF;
-      value[1] = fTemp & 0xFF;
-      uint8_t PDULen = 28 + RIDLength + 2; // getResponse PDU length plus one byte
-      SNMP_GETREQUEST_DATA1[1] = PDULen;
-      SNMP_GETREQUEST_DATA3[1] = SNMP_GETREQUEST_DATA3[1] + 2; // Add 2 bytes to the varbind list to accommodate the degrees F value being returned
-      SNMP_GETREQUEST_DATA3[3] = SNMP_GETREQUEST_DATA3[3] + 2; // Add 2 bytes to the varbind item to accommodate the degrees F value being returned
-      uint8_t packetLen = (PDULen + 7 + communityLen); // +community length
-      SNMP_GETREQUEST_DATA0[1] = packetLen;
-      int responseBytes = (packetLen + 2); // +2 to add back the header bytes
-      uint8_t responsePayload[responseBytes];
-      memcpy(responsePayload,SNMP_GETREQUEST_DATA0,7);
-      memcpy(responsePayload+7,community,communityLen);
-      memcpy(responsePayload+7+communityLen,SNMP_GETREQUEST_DATA1,2);
-      memcpy(responsePayload+9+communityLen,SNMP_GETREQUEST_DATA2a,RIDLength+2); // Get the Request ID info
-      memcpy(responsePayload+9+communityLen+RIDLength+2,SNMP_GETREQUEST_DATA2b,6); // Get the Error info
-      memcpy(responsePayload+17+communityLen+RIDLength,SNMP_GETREQUEST_DATA3,6);
-      memcpy(responsePayload+23+communityLen+RIDLength,SNMP_GETTEMPF,12);
-      memcpy(responsePayload+35+communityLen+RIDLength,dataType,2);
-      memcpy(responsePayload+37+communityLen+RIDLength,value,2);
-      udp.writeTo(responsePayload,responseBytes,caller,port);
-      Serial.println();
-      break;
-    }
-    case 4 : // Return humidity
-    {
-      uint8_t dataType[2] = {0x02,0x01}; // Integer, 1 byte
-      uint8_t PDULen = 28 + RIDLength + 1; // getResponse PDU length plus one byte
-      SNMP_GETREQUEST_DATA1[1] = PDULen;
-      SNMP_GETREQUEST_DATA3[1] = SNMP_GETREQUEST_DATA3[1] + 1; // Add byte to the varbind list to accommodate the RH% value being returned
-      SNMP_GETREQUEST_DATA3[3] = SNMP_GETREQUEST_DATA3[3] + 1; // Add byte to the varbind item to accommodate the RH% value being returned
-      uint8_t packetLen = (PDULen + 7 + communityLen); // +community length
-      SNMP_GETREQUEST_DATA0[1] = packetLen;
-      int responseBytes = (packetLen + 2); // +2 to add back the header bytes
-      uint8_t responsePayload[responseBytes];
-      memcpy(responsePayload,SNMP_GETREQUEST_DATA0,7);
-      memcpy(responsePayload+7,community,communityLen);
-      memcpy(responsePayload+7+communityLen,SNMP_GETREQUEST_DATA1,2);
-      memcpy(responsePayload+9+communityLen,SNMP_GETREQUEST_DATA2a,RIDLength+2); // Get the Request ID info
-      memcpy(responsePayload+9+communityLen+RIDLength+2,SNMP_GETREQUEST_DATA2b,6); // Get the Error info
-      memcpy(responsePayload+17+communityLen+RIDLength,SNMP_GETREQUEST_DATA3,6);
-      memcpy(responsePayload+23+communityLen+RIDLength,SNMP_GETHUMIDITY,12);
-      memcpy(responsePayload+35+communityLen+RIDLength,dataType,2);
-      responsePayload[37+communityLen+RIDLength] = pHumidity;
-      udp.writeTo(responsePayload,responseBytes,caller,port);
-      Serial.println();
-      break;
-    }
-    case 5 : // Return sysName (hostname)
-    {
-      uint8_t dataType[2] = {0x04,hostnameLen}; // String, length of hostname
-      uint8_t PDULen = 24 + RIDLength + hostnameLen; // 8-byte OID
-      SNMP_GETREQUEST_DATA1[1] = PDULen;
-      SNMP_GETREQUEST_DATA3[1] = SNMP_GETREQUEST_DATA3[1] + hostnameLen;
-      SNMP_GETREQUEST_DATA3[3] = SNMP_GETREQUEST_DATA3[3] + hostnameLen;
-      uint8_t packetLen = (PDULen + 7 + communityLen);
-      SNMP_GETREQUEST_DATA0[1] = packetLen;
-      int responseBytes = (packetLen + 2);
-      uint8_t responsePayload[responseBytes];
-      memcpy(responsePayload,SNMP_GETREQUEST_DATA0,7);
-      memcpy(responsePayload+7,community,communityLen);
-      memcpy(responsePayload+7+communityLen,SNMP_GETREQUEST_DATA1,2);
-      memcpy(responsePayload+9+communityLen,SNMP_GETREQUEST_DATA2a,RIDLength+2);
-      memcpy(responsePayload+9+communityLen+RIDLength+2,SNMP_GETREQUEST_DATA2b,6);
-      memcpy(responsePayload+17+communityLen+RIDLength,SNMP_GETREQUEST_DATA3,6);
-      memcpy(responsePayload+23+communityLen+RIDLength,SNMP_GETSYSNAME,8);
-      memcpy(responsePayload+31+communityLen+RIDLength,dataType,2);
-      memcpy(responsePayload+33+communityLen+RIDLength,hostname,hostnameLen);
-      udp.writeTo(responsePayload,responseBytes,caller,port);
-      Serial.println();
-      break;
-    }
-  }
+
+  xSemaphoreTake(snmpMutex, portMAX_DELAY);
+  snmp.setCommunity(community, communityLen);
+  snmp.installUsers(keys, keyCount);
+  snmpV3FromDhcp = fromDhcp;
+  xSemaphoreGive(snmpMutex);
+  memset(keys, 0, sizeof(keys));
 }
 
 void setup() {
   Serial.begin(115200);
   delay(50);
+
+  snmpMutex = xSemaphoreCreateMutex();
+  snprintf(sysDescrFull, sizeof(sysDescrFull), "%s v%s%s", SYS_DESCR, FIRMWARE_VERSION, BOARD_DESCR);
+  sysDescrLen = strlen(sysDescrFull);
 
   // Load configuration (compiled defaults, overlaid by valid NVS values).
   loadConfig();
@@ -988,7 +1112,8 @@ void setup() {
   if (DHCPControl == DHCP_NEVER) {
     ETH.config(deviceIP, deviceGateway, deviceSubnet);
   } else {
-    dhcp.setCustomOptions(authorizedSNMPOption, readCommunityOption);
+    dhcp.setCustomOptions(authorizedSNMPOption, readCommunityOption, snmpV3UserOption);
+    dhcp.setVendorClass(DHCP_VENDOR_CLASS);
     DHCPClient::printMAC(Serial);
     if (!dhcp.begin()) {
       Serial.println("DHCP: failed to bind UDP port 68");
@@ -1012,6 +1137,26 @@ void setup() {
   }
   dhcpLastQueryMs = millis();
 
+  // SNMP agent: engine identity (enterprise + MAC), boots counter, users.
+  {
+    uint8_t mac[6];
+    ETH.macAddress(mac);
+    snmpEngineID[0] = 0x80 | ((SNMP_ENGINE_ENTERPRISE >> 24) & 0x7F);
+    snmpEngineID[1] = (SNMP_ENGINE_ENTERPRISE >> 16) & 0xFF;
+    snmpEngineID[2] = (SNMP_ENGINE_ENTERPRISE >> 8) & 0xFF;
+    snmpEngineID[3] = SNMP_ENGINE_ENTERPRISE & 0xFF;
+    snmpEngineID[4] = 0x03;                       // format: MAC address
+    memcpy(snmpEngineID + 5, mac, 6);
+    snmpEngineIDLen = 11;
+    snmp.setEngine(snmpEngineID, snmpEngineIDLen, nextEngineBoots());
+    snmp.enableVersions(SNMP_V1V2C_ENABLED, SNMP_V3_ENABLED);
+    snmp.setMinSecurityLevel(SNMPv3MinSecurity);
+    snmp.setGetter(snmpGetValue);
+    uint64_t seed = ((uint64_t)esp_random() << 32) | esp_random();
+    snmp.setSaltSeed(seed);
+    applySnmpConfig();
+  }
+
   // Revert monitoring: if the last boot applied a network change, watch for a
   // valid SNMP request within REVERT_TIMEOUT.
   if (DHCPControl == DHCP_IFAVAILABLE && getRevertPending()) {
@@ -1026,79 +1171,46 @@ void setup() {
   // Initialize sampling timer
   timer.every(30000, sample); // Take a sensor reading every 30 seconds
 
-  // Begin listening for incoming GetRequest on UDP port 161
+  // Begin listening for SNMP requests on UDP port 161
   if (udp.listen(161)) {
     Serial.print("UDP Listening on IP: ");
     Serial.println(ETH.localIP());
-    // If we receive a packet, verify unicast, valid caller IP address and packet length, then parse and respond
     udp.onPacket([](AsyncUDPPacket packet) {
       // Discard broadcast or multicast messages
-      if(!packet.isBroadcast() && !packet.isMulticast())
-      {
-        // Check for IP authentication and message size before processing any data
-        if(authRequest(packet.remoteIP()) && packet.length() < (communityLen + 44) && packet.length() > (communityLen + 34))
-        {
-          Serial.print("Successful IP Authentication.");
-          Serial.println();
-          Serial.print("From: ");
-          Serial.print(packet.remoteIP());
-          Serial.print(":");
-          Serial.print(packet.remotePort());
-          Serial.println();
+      if (packet.isBroadcast() || packet.isMulticast()) return;
+      // If we're still busy (flooded, or being reconfigured), drop this one;
+      // the manager will retry.
+      if (xSemaphoreTake(snmpMutex, 0) != pdTRUE) return;
 
-          switch (parseRequest(packet.data(),packet.length()))
-          {
-            case 0 : // Return uptime
-            {
-              Serial.print("Sending uptime.");
-              sendGetResponse(0,packet.remoteIP(),packet.remotePort());
-              blocking = false;
-              snmpServiced = true;
-              break;
-            }
-            case 1 : // Return hostname
-              Serial.print("Sending hostname.");
-              sendGetResponse(1,packet.remoteIP(),packet.remotePort());
-              blocking = false;
-              snmpServiced = true;
-            break;
-            case 2 : // Return .1 degrees C
-              Serial.print("Sending .1 degrees C.");
-              sendGetResponse(2,packet.remoteIP(),packet.remotePort());
-              blocking = false;
-              snmpServiced = true;
-            break;
-            case 3 : // Return degrees F
-              Serial.print("Sending degrees F.");
-              sendGetResponse(3,packet.remoteIP(),packet.remotePort());
-              blocking = false;
-              snmpServiced = true;
-            break;
-            case 4 : // Return humidity
-              Serial.print("Sending humidity.");
-              sendGetResponse(4,packet.remoteIP(),packet.remotePort());
-              blocking = false;
-              snmpServiced = true;
-            break;
-            case 5 : // Return sysName (hostname)
-              Serial.print("Sending sysName.");
-              sendGetResponse(5,packet.remoteIP(),packet.remotePort());
-              blocking = false;
-              snmpServiced = true;
-            break;
-            default : // Return error
-              Serial.println("-1 returned from parser.  Ignore caller.");
-              blocking = false;
-            break;
-          }
+      static uint8_t reply[1472];
+      size_t replyLen = 0;
+      bool serviced = false;
+      // Check the caller's IP before touching any of the payload
+      if (authRequest(packet.remoteIP()))
+      {
+        replyLen = snmp.handle(packet.data(), packet.length(), reply, sizeof(reply),
+                               engineTimeSec(), serviced);
+        if (replyLen > 0)
+        {
+          udp.writeTo(reply, replyLen, packet.remoteIP(), packet.remotePort());
         }
+      }
+      xSemaphoreGive(snmpMutex);
+
+      if (serviced)
+      {
+        snmpServiced = true;
+        Serial.print("SNMP response sent to ");
+        Serial.print(packet.remoteIP());
+        Serial.print(":");
+        Serial.println(packet.remotePort());
       }
     });
   }
 }
 
 void loop() {
-  handleSerialCommand(); // "G" command: generate DHCP option 231 value (no settings changed)
+  handleSerialCommand(); // "G" / "V" commands: generate DHCP option 231 / 232 values (no settings changed)
   timer.tick(); // Temp & humidity sampling
 
   // Revert monitoring: promote-to-good on first SNMP request, or revert on timeout.

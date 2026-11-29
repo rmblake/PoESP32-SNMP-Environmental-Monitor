@@ -564,3 +564,7 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## Mbed TLS
+The SNMPv3 cryptography (HMAC-MD5/SHA/SHA-2 and AES) uses Mbed TLS, which is bundled with the ESP32 Arduino core (ESP-IDF) and is not redistributed by this project.
+Mbed TLS is licensed under the Apache License 2.0 (or GPL-2.0-or-later): https://github.com/Mbed-TLS/mbedtls/blob/development/LICENSE

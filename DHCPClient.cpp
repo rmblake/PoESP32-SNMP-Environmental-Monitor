@@ -9,14 +9,16 @@
 #define DHCP_COOKIE_LEN 4
 
 DHCPClient::DHCPClient()
-  : _authOpt(230), _commOpt(231), _xid(0), _started(false), _rxLen(0), _rxReady(false) {
+  : _authOpt(230), _commOpt(231), _v3Opt(232), _vendorClassLen(0), _xid(0), _started(false), _rxLen(0), _rxReady(false) {
   memset(_mac, 0, sizeof(_mac));
   memset(_rxPacket, 0, sizeof(_rxPacket));
 }
 
-void DHCPClient::setCustomOptions(uint8_t authorizedHostsOption, uint8_t communityOption) {
+void DHCPClient::setCustomOptions(uint8_t authorizedHostsOption, uint8_t communityOption,
+                                  uint8_t v3UserOption) {
   _authOpt = authorizedHostsOption;
   _commOpt = communityOption;
+  _v3Opt = v3UserOption;
 }
 
 bool DHCPClient::begin() {
@@ -67,13 +69,35 @@ void DHCPClient::_buildHeader(uint8_t* buf) {
   memcpy(buf + DHCP_FIXED_LEN, cookie, DHCP_COOKIE_LEN);
 }
 
-// Append option 55 (Parameter Request List) including the custom options.
+void DHCPClient::setVendorClass(const char* vendorClass) {
+  size_t n = vendorClass ? strlen(vendorClass) : 0;
+  if (n > DHCP_MAX_VENDOR_CLASS_LEN) n = DHCP_MAX_VENDOR_CLASS_LEN;
+  if (n) memcpy(_vendorClass, vendorClass, n);
+  _vendorClass[n] = '\0';
+  _vendorClassLen = (uint8_t)n;
+}
+
+// Append option 57 (Maximum DHCP Message Size), option 60 (Vendor Class
+// Identifier, if set) and option 55 (Parameter Request List) including the
+// custom options. Used by both DISCOVER and REQUEST.
 void DHCPClient::_setRequestedList(uint8_t* buf, size_t& off) {
   static const uint8_t stdOpts[] = {
     DHCP_OPT_SUBNET_MASK, DHCP_OPT_ROUTER, DHCP_OPT_DNS, DHCP_OPT_HOSTNAME,
     DHCP_OPT_LEASE_TIME, DHCP_OPT_RENEWAL_TIME, DHCP_OPT_REBIND_TIME
   };
-  const uint8_t customOpts[] = { _authOpt, _commOpt };
+  const uint8_t customOpts[] = { _authOpt, _commOpt, _v3Opt };
+
+  buf[off++] = DHCP_OPT_MAX_MSG_SIZE;
+  buf[off++] = 2;
+  buf[off++] = (DHCP_PACKET_SIZE >> 8) & 0xFF;
+  buf[off++] = DHCP_PACKET_SIZE & 0xFF;
+
+  if (_vendorClassLen > 0) {
+    buf[off++] = DHCP_OPT_VENDOR_CLASS;
+    buf[off++] = _vendorClassLen;
+    memcpy(buf + off, _vendorClass, _vendorClassLen);
+    off += _vendorClassLen;
+  }
 
   buf[off++] = DHCP_OPT_PARAM_REQ;
   buf[off++] = sizeof(stdOpts) + sizeof(customOpts);
@@ -168,7 +192,7 @@ bool DHCPClient::_wait(uint8_t expectedType, uint32_t timeoutMs,
       size_t optLen = (_rxLen >= DHCP_FIXED_LEN + DHCP_COOKIE_LEN)
                         ? (_rxLen - DHCP_FIXED_LEN - DHCP_COOKIE_LEN) : 0;
 
-      parseOptions(opts, optLen, _authOpt, _commOpt, cfg, sid, msgType);
+      parseOptions(opts, optLen, _authOpt, _commOpt, _v3Opt, cfg, sid, msgType);
 
       if (msgType == expectedType) {
         serverId = sid;
@@ -261,7 +285,7 @@ void DHCPClient::printMAC(Stream& out) {
 // Parse a DHCP option stream after the magic cookie.
 // Extracts message type, server id, and all fields we care about.
 bool DHCPClient::parseOptions(const uint8_t* opts, size_t len,
-                              uint8_t authOpt, uint8_t commOpt,
+                              uint8_t authOpt, uint8_t commOpt, uint8_t v3Opt,
                               DHCPConfig& cfg, IPAddress& serverId,
                               uint8_t& msgType) {
   msgType = 0;
@@ -325,7 +349,7 @@ bool DHCPClient::parseOptions(const uint8_t* opts, size_t len,
         break;
 
       default:
-        // Custom options (authorized hosts / community).
+        // Custom options (authorized hosts / community / SNMPv3 user).
         if (code == authOpt) {
           if ((optLen % 4) == 0) {
             uint8_t count = optLen / 4;
@@ -348,6 +372,17 @@ bool DHCPClient::parseOptions(const uint8_t* opts, size_t len,
             cfg.hasCommunity = (n > 0);
           }
           // Empty community = "not present" (leave current).
+        } else if (code == v3Opt) {
+          if (optLen > 0) {
+            // Trim any trailing NUL the server may append to the string.
+            uint8_t n = 0;
+            while (n < optLen && val[n] != '\0') n++;
+            memcpy(cfg.v3User, val, n);   // optLen <= 255 == buffer capacity
+            cfg.v3User[n] = '\0';
+            cfg.v3UserLen = n;
+            cfg.hasV3User = (n > 0);
+          }
+          // Empty value = "not present" (leave current).
         }
         break;
     }
